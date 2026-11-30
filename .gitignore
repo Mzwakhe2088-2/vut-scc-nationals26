@@ -1,0 +1,40 @@
+# Compiled binaries & build artifacts
+build/
+*.o
+*.so
+*.a
+*.mod
+
+# Containers, archives & datasets
+*.sif
+*.sqfs
+*.tar.gz
+*.tgz
+*.zip
+*.nc
+*.h5
+*.hdf5
+data/
+datasets/
+
+# LLM model weights (llama.cpp)
+*.gguf
+*.bin
+models/
+
+# Python virtual environments & caches
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Benchmark run outputs & logs
+results/
+logs/
+*.log
+
+# Secrets & local cluster keys
+munge.key
+id_ed25519*
+id_rsa*
+*.env
