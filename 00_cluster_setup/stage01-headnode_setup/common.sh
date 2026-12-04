@@ -60,7 +60,7 @@ run() {
     fi
     return 0
 }
-
+                                                                                                                                                        
 # ensure_line <file> <line>  - adds the line only if it is not already there
 ensure_line() {
     local file="$1" line="$2"
