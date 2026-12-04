@@ -1,113 +1,73 @@
-computenode_install.sh#!/bin/bash
+#!/bin/bash
 # computenode_install.sh -- run ON a compute node (normally started by headnode_install.sh)
 # Usage: bash computenode_install.sh [--mode auto|gpu|cpu] [options]
-#   --mode auto            gpu if an NVIDIA GPU is present, otherwise cpu (default)
-#   --allow-cpu-fallback   in gpu mode, switch to cpu on nodes without a GPU instead of failing
-#   --proprietary          proprietary NVIDIA driver instead of open kernel modules
-#   --reboot               reboot after a driver install
-#   --llama-dir PATH       llama.cpp source tree (shared storage)
-set -u
+#   --allow-cpu-fallback  in gpu mode, switch to cpu on a node without a GPU
+#   --dry-run  --yes  --force  --ignore-secure-boot  --proprietary  --reboot  --rollback  --llama-dir PATH
 
 LLAMA_DIR=/shared/llama-cpp/llama.cpp
-MODE=auto; PROPRIETARY=0; REBOOT=0; FALLBACK=0
-die() { echo "ERROR ($(hostname -s)): $*" >&2; exit 1; }
+SELF_DIR=$(dirname "$(realpath "$0")")
+source "$SELF_DIR/install_lib.sh" || { echo "install_lib.sh must sit next to this script" >&2; exit 1; }
 
+MODE=auto; FALLBACK=0; DO_ROLLBACK=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --mode)               MODE="$2"; shift ;;
-    --llama-dir)          LLAMA_DIR="$2"; shift ;;
-    --proprietary)        PROPRIETARY=1 ;;
-    --allow-cpu-fallback) FALLBACK=1 ;;
-    --reboot)             REBOOT=1 ;;
-    *) die "unknown option: $1" ;;
+    --mode) MODE="$2"; shift ;;           --llama-dir) LLAMA_DIR="$2"; shift ;;
+    --allow-cpu-fallback) FALLBACK=1 ;;   --proprietary) PROPRIETARY=1 ;;
+    --reboot) DO_REBOOT=1 ;;              --force) FORCE=1 ;;
+    --ignore-secure-boot) IGNORE_SB=1 ;;  --dry-run) DRY_RUN=1 ;;
+    --yes) ASSUME_YES=1 ;;                --rollback) DO_ROLLBACK=1 ;;
+    *) echo "unknown option: $1" >&2; exit 1 ;;
   esac
   shift
 done
 
-SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
-NEED_REBOOT=0
+setup_logging computenode
+trap on_exit EXIT
+acquire_lock
+detect_os
+[ "$DO_ROLLBACK" -eq 1 ] && { check_sudo; rollback; exit 0; }
 
-. /etc/os-release
-MAJOR=${VERSION_ID%%.*}
-case "$ID" in rocky|rhel|almalinux) ;; *) die "unsupported OS: $ID" ;; esac
-case "$MAJOR" in 8|9|10) ;; *) die "unsupported version: $VERSION_ID" ;; esac
-[ "$(uname -m)" = x86_64 ] || die "x86_64 only"
-REPO=rhel$MAJOR
+step "Pre-flight"
+check_sudo
+[ -d "$LLAMA_DIR" ] && [ -r "$LLAMA_DIR" ] || die "cannot read $LLAMA_DIR (is shared storage mounted on this node?)"
 
-$SUDO dnf install -y dnf-plugins-core pciutils libgomp || die "base packages failed"
-HAS_GPU=0; lspci | grep -qi nvidia && HAS_GPU=1
+step "Base packages"
+must dnf_install dnf-plugins-core pciutils libgomp
 
-# ---------- resolve mode ----------
+step "Resolve mode and check the shared build"
+HAS_GPU=0; lspci 2>/dev/null | grep -qi nvidia && HAS_GPU=1
 case "$MODE" in
   auto) if [ $HAS_GPU -eq 1 ]; then MODE=gpu; else MODE=cpu; fi ;;
   gpu)  if [ $HAS_GPU -eq 0 ]; then
-          if [ $FALLBACK -eq 1 ]; then echo "No NVIDIA GPU here: falling back to cpu mode."; MODE=cpu
-          else die "no NVIDIA GPU found (rerun with --allow-cpu-fallback to use the CPU)"; fi
+          if [ "$FALLBACK" -eq 1 ]; then warn "no NVIDIA GPU here: falling back to cpu mode"; MODE=cpu
+          else die "no NVIDIA GPU found (use --allow-cpu-fallback to run in cpu mode)"; fi
         fi ;;
   cpu)  ;;
   *)    die "--mode must be auto, gpu or cpu" ;;
 esac
-echo "Node $(hostname -s) | $PRETTY_NAME | mode: $MODE"
-
-# ---------- GPU setup ----------
-setup_gpu() {
-  if [ "$MAJOR" = 8 ]; then
-    $SUDO dnf config-manager --set-enabled powertools
-    $SUDO dnf install -y "kernel-devel-$(uname -r)" kernel-headers
-  else
-    $SUDO dnf config-manager --set-enabled crb
-    $SUDO dnf install -y kernel-devel-matched kernel-headers
-  fi
-  $SUDO dnf install -y epel-release
-  if [ ! -f "/etc/yum.repos.d/cuda-$REPO.repo" ]; then
-    $SUDO dnf config-manager --add-repo \
-      "https://developer.download.nvidia.com/compute/cuda/repos/$REPO/x86_64/cuda-$REPO.repo" \
-      || die "could not add NVIDIA repo (internet access?)"
-  fi
-  $SUDO dnf clean expire-cache
-
-  if nvidia-smi -L >/dev/null 2>&1; then
-    echo "Driver already working:"; nvidia-smi -L
-  else
-    if [ "$PROPRIETARY" -eq 1 ]; then STREAM=latest-dkms; KMOD=kmod-nvidia-latest-dkms
-    else STREAM=open-dkms; KMOD=kmod-nvidia-open-dkms; fi
-    [ "$MAJOR" != 10 ] && $SUDO dnf module enable -y "nvidia-driver:$STREAM"
-    $SUDO dnf install -y nvidia-driver-cuda "$KMOD" || die "driver install failed"
-    NEED_REBOOT=1
-  fi
-
-  # the shared CUDA build loads libcudart/libcublas from /usr/local/cuda on this node
-  $SUDO dnf install -y cuda-toolkit || die "cuda-toolkit install failed"
-  $SUDO tee /etc/profile.d/cuda.sh >/dev/null <<'EOF'
-export PATH=/usr/local/cuda/bin:$PATH
-export LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}
-EOF
-}
-
-# ---------- verify the shared build runs on this node ----------
-verify() {
-  RPC="$LLAMA_DIR/build-$MODE/bin/rpc-server"
-  if [ ! -x "$RPC" ]; then
-    echo "WARNING: $RPC missing. Run headnode_install.sh --mode $MODE --skip-nodes first."; return
-  fi
-  MISSING=$(LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-} ldd "$RPC" 2>&1 | grep "not found")
-  if [ -n "$MISSING" ]; then echo "MISSING LIBRARIES:"; echo "$MISSING"
-  else echo "rpc-server libraries OK"; fi
-  LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-} "$RPC" --help >/dev/null 2>&1
-  RC=$?
-  [ $RC -eq 132 ] && echo "WARNING: illegal instruction: the build uses CPU features this node lacks. Rebuild the head with --portable."
-  [ $RC -eq 127 ] && echo "WARNING: rpc-server could not start (missing libraries above)."
-}
-
-[ "$MODE" = gpu ] && setup_gpu
-verify
-
-# record which build this node should use (read by the benchmark script)
-MODEDIR="$(dirname "$LLAMA_DIR")/node-modes"
-mkdir -p "$MODEDIR" 2>/dev/null && echo "$MODE" > "$MODEDIR/$(hostname -s).mode" || true
-
-if [ $NEED_REBOOT -eq 1 ]; then
-  echo ">>> Driver installed on $(hostname -s): reboot required before nvidia-smi works."
-  [ $REBOOT -eq 1 ] && { echo "Rebooting in 5s..."; sleep 5; $SUDO reboot; }
+ok "mode: $MODE"
+RPC="$LLAMA_DIR/build-$MODE/bin/rpc-server"
+if [ ! -x "$RPC" ] && [ "$FORCE" -ne 1 ]; then
+  die "$RPC not found: run headnode_install.sh --mode $MODE first (or --force to set up this node anyway)"
 fi
-echo "Node $(hostname -s) done (mode: $MODE)."
+if [ "$MODE" = gpu ]; then check_disk / "$MIN_FREE_ROOT_GB_GPU" "root filesystem"; else check_disk / "$MIN_FREE_ROOT_GB_CPU" "root filesystem"; fi
+
+if [ "$MODE" = gpu ]; then must nv_prereqs; must nv_driver; must nv_toolkit; fi
+
+step "Verify the shared build runs on this node"
+verify_binary "$RPC" || true
+if [ "$MODE" = gpu ]; then
+  if [ "$NEED_REBOOT" -eq 1 ]; then info "nvidia-smi check skipped until the reboot"
+  elif [ "$DRY_RUN" -eq 0 ]; then check "nvidia-smi works" nvidia-smi -L; fi
+fi
+
+step "Record this node's mode"
+if [ "$HAD_ERR" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then       # only after everything succeeded
+  d="$LLAMA_ROOT/node-modes"; f="$d/$HOST.mode"
+  mkdir -p "$d" && echo "$MODE" > "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f" && { ok "recorded: $f = $MODE"; manifest_add file "$f"; } \
+    || warn "could not write $f"
+else info "not recorded (errors above, or dry run)"; fi
+
+maybe_reboot
+[ "$HAD_ERR" -eq 0 ] || exit 1
+ok "Node $HOST finished (mode: $MODE)."

@@ -23,16 +23,16 @@ cmake --build build --config Release -j
 please note that : After building binaries will be available in: ```./build/bin/```  and verify that the llama cli tool is working by entering ```./build/bin/llama-cli --help```
 
 ## How to use the setup scripts
-
+first installs the packages on the headnode then passes on the execution to the computenode
 ```
 # GPU cluster
-bash headnode_install.sh --mode gpu --nodes "computenode01 computenode02"
+bash headnode_install.sh --mode gpu --nodes "compute01 compute02"
 
 # CPU-only cluster
-bash headnode_install.sh --mode cpu --nodes "computenode01 computenode02"
+bash headnode_install.sh --mode cpu --nodes "compute01 compute02"
 
 # GPU build, but let nodes without a GPU run on CPU
-bash headnode_install.sh --mode gpu --allow-cpu-fallback --nodes "computenode01 computenode02"
+bash headnode_install.sh --mode gpu --allow-cpu-fallback --nodes "compute01 compute02"
 ```
 
 ## how to start running the benchmarks
