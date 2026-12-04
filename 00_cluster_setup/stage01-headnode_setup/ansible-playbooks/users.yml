@@ -1,0 +1,6 @@
+# NOTE: UUIDs must be unique and never reused, for security reasons
+cluster_users:
+  - { name: smmdlovu, uid: 2001, sudo: true }
+  - { name: nsmabote,    uid: 2002, sudo: true }
+  - { name: lsambang,      uid: 2003, sudo: true }
+  - { name: mzondo,      uid: 2004, sudo: true }
